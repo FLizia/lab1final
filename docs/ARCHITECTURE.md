@@ -290,6 +290,25 @@ command_registry = {
 
 ## 6. 异常处理策略
 
+### 5.4 补全子系统（Completer）
+
+为了实现安全、可扩展且跨平台的 Tab 补全，系统在 CLI 层引入了 Completer 抽象和多上下文路由器：
+
+- 组件划分：
+    - `ICompleter`：补全接口，定义 `get_completions(text, cursor_pos, context)` 方法，返回匹配项与替换起始位置。
+    - `CommandCompleter`：基于 `command_registry` 提供命令名补全和简短帮助提示。
+    - `FileCompleter`：在文件参数上下文提供文件与目录名补全，安全地限制到 `workspace.current_dir` 子树，并在目录后追加 `/` 表示可进入。
+    - `MultiContextCompleter`：根据当前命令和解析器上下文路由到命令或文件补全器。
+
+- 设计要点：
+    - **上下文感知**：补全器根据解析结果（如第一个 token 为需要文件参数的命令）自动切换模式。
+    - **安全限制**：FileCompleter 会对用户输入的路径进行规范化（`os.path.abspath`）并确保候选路径以 `workspace.current_dir` 为前缀，从而阻止 `..` 越权补全。
+    - **性能**：目录枚举有短期缓存（默认 10 秒）并限制返回结果（默认 20 项），避免在大目录中耗尽时间。
+    - **跨平台**：在 POSIX 尽量使用 `readline` 设置 completer，Windows 上使用纯 Python 实现的按键拦截回退，保证无需第三方依赖。
+    - **可扩展性**：新的补全策略只需实现 `ICompleter` 并在 `cli/interface.py` 中注册。
+
+此设计保持了对 core 层的零入侵：Completer 仅位于 `cli/` 层，使用 `parser.command_registry` 与 `workspace` 的只读信息，不修改核心业务接口。
+
 ### 6.1 异常分类
 
 - **业务异常**：`ValueError`（行号越界、命令格式错误等）

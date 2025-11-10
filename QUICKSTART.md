@@ -3,9 +3,6 @@
 ## 🚀 快速开始（3 步启动）
 
 ### 步骤 1: 进入项目目录
-```powershell
-cd f:\projects\homework\EIE50009_gjrjkfjs\lab1\demo1
-```
 
 ### 步骤 2: 运行验证脚本（可选但推荐）
 ```powershell
@@ -27,6 +24,11 @@ python -m cli.interface
 或者：
 ```powershell
 python __main__.py
+```
+
+可选（启用代码补全功能）：
+```powershell
+python -m cli.interface --enable-completion
 ```
 
 ## 📝 常用操作示例

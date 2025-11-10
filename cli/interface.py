@@ -7,10 +7,20 @@
 """
 
 import sys
+import time
+import shutil
 from typing import Optional
 from core.workspace import Workspace
 from cli.parser import CommandParser
 from persistence.state_memento import save_workspace_state, load_workspace_state
+
+# completion imports (lazy)
+try:
+    import readline  # type: ignore
+except Exception:
+    readline = None
+
+IS_WINDOWS = sys.platform == 'win32'
 
 
 def print_welcome():
@@ -117,17 +127,98 @@ def run_interface():
     
     # 创建命令解析器
     parser = CommandParser(workspace)
-    
+
+    # 尝试设置补全（通过命令行参数 --enable-completion）
+    enable_completion = '--enable-completion' in sys.argv
+    completer = None
+    if enable_completion:
+        try:
+            from cli.completer.multi_context import MultiContextCompleter
+            completer = MultiContextCompleter(workspace, parser)
+            if not IS_WINDOWS and readline:
+                # readline adapter
+                def rl_adapter(text, state):
+                    # provide context
+                    ctx = {'active_file': workspace.active_file, 'open_files': list(workspace.editors.keys())}
+                    comps, replace_start = completer.get_completions(text, len(text), ctx)
+                    try:
+                        # when matches >1 and quick repeated Tab, display help
+                        return comps[state] + (' ' if not comps[state].endswith('/') else '')
+                    except Exception:
+                        return None
+
+                readline.set_completer(rl_adapter)
+                try:
+                    readline.parse_and_bind('tab: complete')
+                except Exception:
+                    pass
+            else:
+                # Windows fallback will be used in input loop
+                pass
+        except Exception:
+            completer = None
+
     # 打印欢迎信息
     print_welcome()
-    
+
     # 主循环
     while True:
         try:
             # 显示提示符
             current_file = workspace.active_file or "(无活动文件)"
             prompt = f"[{current_file}] > "
-            command_line = input(prompt).strip()
+
+            if IS_WINDOWS and enable_completion and completer and not readline:
+                # Windows pure-Python input with Tab handling
+                from msvcrt import getwch, kbhit
+
+                buffer = ''
+                sys.stdout.write(prompt)
+                sys.stdout.flush()
+                while True:
+                    ch = getwch()
+                    if ch == '\r' or ch == '\n':
+                        print('')
+                        command_line = buffer
+                        break
+                    if ch == '\x08':
+                        # backspace
+                        if buffer:
+                            buffer = buffer[:-1]
+                            sys.stdout.write('\b \b')
+                            sys.stdout.flush()
+                        continue
+                    if ch == '\t':
+                        # Tab pressed -> compute completions
+                        comps, replace_start = completer.get_completions(buffer, len(buffer), {'active_file': workspace.active_file, 'open_files': list(workspace.editors.keys())})
+                        if not comps:
+                            continue
+                        if len(comps) == 1:
+                            # complete inline
+                            # find last token start
+                            token_start = replace_start
+                            # replace buffer tail
+                            buffer = buffer[:token_start] + comps[0]
+                            # redraw
+                            sys.stdout.write('\r' + ' ' * (len(prompt) + 80) + '\r')
+                            sys.stdout.write(prompt + buffer)
+                            sys.stdout.flush()
+                        else:
+                            # list options
+                            print('\n')
+                            for c in comps:
+                                print(c)
+                            # reprint prompt+buffer
+                            sys.stdout.write(prompt + buffer)
+                            sys.stdout.flush()
+                        continue
+                    # normal char
+                    buffer += ch
+                    sys.stdout.write(ch)
+                    sys.stdout.flush()
+                command_line = command_line.strip()
+            else:
+                command_line = input(prompt).strip()
             
             # 跳过空行
             if not command_line:
