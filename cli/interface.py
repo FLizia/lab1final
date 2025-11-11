@@ -4,23 +4,16 @@
   - 主循环实现
   - 用户交互界面
   - 退出流程处理
+  
+版本 v1.1: 集成终端抽象层，修复方向键/退格键问题
 """
 
 import sys
-import time
-import shutil
 from typing import Optional
 from core.workspace import Workspace
 from cli.parser import CommandParser
 from persistence.state_memento import save_workspace_state, load_workspace_state
-
-# completion imports (lazy)
-try:
-    import readline  # type: ignore
-except Exception:
-    readline = None
-
-IS_WINDOWS = sys.platform == 'win32'
+from cli.terminal import create_input_handler, IInputHandler, TerminalSetupError
 
 
 def print_welcome():
@@ -117,7 +110,15 @@ def handle_exit(workspace: Workspace) -> bool:
 
 
 def run_interface():
-    """运行主界面循环"""
+    """
+    运行主界面循环（重构版 v1.1）
+    
+    关键改进：
+    1. 使用 IInputHandler 抽象层替代原生 input()
+    2. 自动适配 POSIX/Windows 平台
+    3. 修复方向键、退格键、Tab补全问题
+    4. 确保异常安全和终端状态恢复
+    """
     # 创建工作区
     workspace = Workspace()
     
@@ -128,130 +129,96 @@ def run_interface():
     # 创建命令解析器
     parser = CommandParser(workspace)
 
-    # 尝试设置补全（通过命令行参数 --enable-completion）
+    # 创建输入处理器（支持补全）
+    input_handler: Optional[IInputHandler] = None
     enable_completion = '--enable-completion' in sys.argv
-    completer = None
-    if enable_completion:
-        try:
-            from cli.completer.multi_context import MultiContextCompleter
-            completer = MultiContextCompleter(workspace, parser)
-            if not IS_WINDOWS and readline:
-                # readline adapter
-                def rl_adapter(text, state):
-                    # provide context
-                    ctx = {'active_file': workspace.active_file, 'open_files': list(workspace.editors.keys())}
-                    comps, replace_start = completer.get_completions(text, len(text), ctx)
-                    try:
-                        # when matches >1 and quick repeated Tab, display help
-                        return comps[state] + (' ' if not comps[state].endswith('/') else '')
-                    except Exception:
-                        return None
-
-                readline.set_completer(rl_adapter)
-                try:
-                    readline.parse_and_bind('tab: complete')
-                except Exception:
-                    pass
-            else:
-                # Windows fallback will be used in input loop
-                pass
-        except Exception:
-            completer = None
+    
+    try:
+        if enable_completion:
+            # 启用补全：创建 completer 并注入到终端处理器
+            try:
+                from cli.completer.multi_context import MultiContextCompleter
+                completer = MultiContextCompleter(workspace, parser)
+                input_handler = create_input_handler(completer=completer)
+            except (ImportError, TerminalSetupError) as e:
+                print(f"[WARN] 补全功能不可用: {e}")
+                print("[INFO] 将使用基础输入模式（无补全）")
+                input_handler = create_input_handler()  # 不带补全
+        else:
+            # 不启用补全：创建基础输入处理器
+            input_handler = create_input_handler()
+        
+        # 初始化终端设置
+        input_handler.setup()
+    
+    except TerminalSetupError as e:
+        print(f"[ERROR] 终端初始化失败: {e}")
+        print("[INFO] 将使用标准 input() 回退模式（功能受限）")
+        input_handler = None
 
     # 打印欢迎信息
     print_welcome()
+    
+    if enable_completion and input_handler:
+        print("[INFO] 补全已启用（按 Tab 键补全命令/文件路径）\n")
 
     # 主循环
-    while True:
-        try:
-            # 显示提示符
-            current_file = workspace.active_file or "(无活动文件)"
-            prompt = f"[{current_file}] > "
-
-            if IS_WINDOWS and enable_completion and completer and not readline:
-                # Windows pure-Python input with Tab handling
-                from msvcrt import getwch, kbhit
-
-                buffer = ''
-                sys.stdout.write(prompt)
-                sys.stdout.flush()
-                while True:
-                    ch = getwch()
-                    if ch == '\r' or ch == '\n':
-                        print('')
-                        command_line = buffer
-                        break
-                    if ch == '\x08':
-                        # backspace
-                        if buffer:
-                            buffer = buffer[:-1]
-                            sys.stdout.write('\b \b')
-                            sys.stdout.flush()
-                        continue
-                    if ch == '\t':
-                        # Tab pressed -> compute completions
-                        comps, replace_start = completer.get_completions(buffer, len(buffer), {'active_file': workspace.active_file, 'open_files': list(workspace.editors.keys())})
-                        if not comps:
-                            continue
-                        if len(comps) == 1:
-                            # complete inline
-                            # find last token start
-                            token_start = replace_start
-                            # replace buffer tail
-                            buffer = buffer[:token_start] + comps[0]
-                            # redraw
-                            sys.stdout.write('\r' + ' ' * (len(prompt) + 80) + '\r')
-                            sys.stdout.write(prompt + buffer)
-                            sys.stdout.flush()
-                        else:
-                            # list options
-                            print('\n')
-                            for c in comps:
-                                print(c)
-                            # reprint prompt+buffer
-                            sys.stdout.write(prompt + buffer)
-                            sys.stdout.flush()
-                        continue
-                    # normal char
-                    buffer += ch
-                    sys.stdout.write(ch)
-                    sys.stdout.flush()
-                command_line = command_line.strip()
-            else:
-                command_line = input(prompt).strip()
-            
-            # 跳过空行
-            if not command_line:
-                continue
-            
-            # 处理特殊命令
-            if command_line.lower() == 'exit':
-                if handle_exit(workspace):
-                    print("\n再见！")
-                    break
+    try:
+        while True:
+            try:
+                # 构建动态提示符
+                current_file = workspace.active_file or "(无活动文件)"
+                prompt = f"[{current_file}] > "
+                
+                # 读取用户输入（使用终端抽象层）
+                if input_handler:
+                    command_line = input_handler.read_line(prompt)
                 else:
+                    # 回退模式：使用标准 input()
+                    command_line = input(prompt)
+                
+                command_line = command_line.strip()
+                
+                # 跳过空行
+                if not command_line:
                     continue
+                
+                # 处理特殊命令
+                if command_line.lower() == 'exit':
+                    if handle_exit(workspace):
+                        print("\n再见！")
+                        break
+                    else:
+                        continue
+                
+                if command_line.lower() == 'help':
+                    print_help()
+                    continue
+                
+                # 解析并执行命令
+                result = parser.parse_and_execute(command_line)
+                
+                # 显示结果
+                if result:
+                    print(result)
             
-            if command_line.lower() == 'help':
-                print_help()
-                continue
-            
-            # 解析并执行命令
-            result = parser.parse_and_execute(command_line)
-            
-            # 显示结果
-            if result:
-                print(result)
-        
-        except KeyboardInterrupt:
-            print("\n\n使用 'exit' 命令退出程序")
-        except EOFError:
-            print("\n")
-            if handle_exit(workspace):
-                print("再见！")
-                break
-        except Exception as e:
-            print(f"发生错误: {e}")
+            except KeyboardInterrupt:
+                print("\n\n使用 'exit' 命令退出程序")
+            except EOFError:
+                print("\n")
+                if handle_exit(workspace):
+                    print("再见！")
+                    break
+            except Exception as e:
+                print(f"发生错误: {e}")
+    
+    finally:
+        # 关键修复：确保终端状态清理（必须在 finally 块中）
+        if input_handler:
+            try:
+                input_handler.cleanup()
+            except Exception as e:
+                print(f"[WARN] 终端清理失败: {e}", file=sys.stderr)
 
 
 def main():

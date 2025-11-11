@@ -26,10 +26,15 @@ python -m cli.interface
 python __main__.py
 ```
 
-可选（启用代码补全功能）：
+**推荐**（启用代码补全功能）：
 ```powershell
 python -m cli.interface --enable-completion
 ```
+
+> **v1.1 新特性**：启用补全后，自动修复终端交互问题：
+> - ✅ 方向键正常导航历史命令（包括Windows小键盘方向键）
+> - ✅ 退格键不破坏提示符（即使超长文件名）
+> - ✅ Tab键智能补全命令和文件路径
 
 ## 📝 常用操作示例
 

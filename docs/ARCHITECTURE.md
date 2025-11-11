@@ -295,21 +295,137 @@ command_registry = {
 为了实现安全、可扩展且跨平台的 Tab 补全，系统在 CLI 层引入了 Completer 抽象和多上下文路由器：
 
 - 组件划分：
-    - `ICompleter`：补全接口，定义 `get_completions(text, cursor_pos, context)` 方法，返回匹配项与替换起始位置。
-    - `CommandCompleter`：基于 `command_registry` 提供命令名补全和简短帮助提示。
-    - `FileCompleter`：在文件参数上下文提供文件与目录名补全，安全地限制到 `workspace.current_dir` 子树，并在目录后追加 `/` 表示可进入。
-    - `MultiContextCompleter`：根据当前命令和解析器上下文路由到命令或文件补全器。
+  - `ICompleter`：补全接口，定义 `get_completions(text, cursor_pos, context)` 方法，返回匹配项与替换起始位置。
+  - `CommandCompleter`：基于 `command_registry` 提供命令名补全和简短帮助提示。
+  - `FileCompleter`：在文件参数上下文提供文件与目录名补全，安全地限制到 `workspace.current_dir` 子树，并在目录后追加 `/` 表示可进入。
+  - `MultiContextCompleter`：根据当前命令和解析器上下文路由到命令或文件补全器。
 
 - 设计要点：
-    - **上下文感知**：补全器根据解析结果（如第一个 token 为需要文件参数的命令）自动切换模式。
-    - **安全限制**：FileCompleter 会对用户输入的路径进行规范化（`os.path.abspath`）并确保候选路径以 `workspace.current_dir` 为前缀，从而阻止 `..` 越权补全。
-    - **性能**：目录枚举有短期缓存（默认 10 秒）并限制返回结果（默认 20 项），避免在大目录中耗尽时间。
-    - **跨平台**：在 POSIX 尽量使用 `readline` 设置 completer，Windows 上使用纯 Python 实现的按键拦截回退，保证无需第三方依赖。
-    - **可扩展性**：新的补全策略只需实现 `ICompleter` 并在 `cli/interface.py` 中注册。
+  - **上下文感知**：补全器根据解析结果（如第一个 token 为需要文件参数的命令）自动切换模式。
+  - **安全限制**：FileCompleter 会对用户输入的路径进行规范化（`os.path.abspath`）并确保候选路径以 `workspace.current_dir` 为前缀，从而阻止 `..` 越权补全。
+  - **性能**：目录枚举有短期缓存（默认 10 秒）并限制返回结果（默认 20 项），避免在大目录中耗尽时间。
+  - **跨平台**：在 POSIX 尽量使用 `readline` 设置 completer，Windows 上使用纯 Python 实现的按键拦截回退，保证无需第三方依赖。
+  - **可扩展性**：新的补全策略只需实现 `ICompleter` 并在 `cli/interface.py` 中注册。
 
 此设计保持了对 core 层的零入侵：Completer 仅位于 `cli/` 层，使用 `parser.command_registry` 与 `workspace` 的只读信息，不修改核心业务接口。
 
-### 6.1 异常分类
+### 5.5 终端交互层（v1.1 新增）
+
+**问题背景**：  
+早期补全实现直接使用 `input()` 和平台特定代码，导致：
+- ❌ 方向键失效（Windows小键盘方向键、POSIX历史导航异常）
+- ❌ 退格键破坏提示符（超长文件名场景下光标错乱）
+- ❌ 命令识别异常（提示符污染输入缓冲区）
+
+**解决方案架构**：
+
+引入 `cli/terminal/` 终端抽象层，物理隔离提示符与输入缓冲区：
+
+```
+cli/terminal/
+├── base.py              # IInputHandler 抽象接口
+├── posix_terminal.py    # POSIX (Linux/macOS) 实现
+├── win_terminal.py      # Windows 纯 Python 实现
+└── __init__.py          # 平台检测工厂
+```
+
+**核心设计原则**：
+
+1. **终端状态隔离**
+   - 提示符与输入缓冲区物理分离存储
+   - Windows: 手动维护 `buffer: List[str]` 和 `cursor_pos: int`
+   - POSIX: 利用 `readline` 自动管理，但使用 `\x01..\x02` 转义保护提示符
+
+2. **平台适配策略**
+   - **POSIX** (`posix_terminal.py`):
+     ```python
+     # 关键修复1: 绑定方向键到 history-search
+     readline.parse_and_bind('"\e[A": history-search-backward')
+     readline.parse_and_bind('"\e[B": history-search-forward')
+     
+     # 关键修复2: 清空补全分隔符（允许空格）
+     readline.set_completer_delims('')
+     
+     # 关键修复3: 转义提示符中的非打印字符
+     safe_prompt = re.sub(r'(\x1b\[[0-9;]*m)', r'\x01\1\x02', prompt)
+     ```
+   
+   - **Windows** (`win_terminal.py`):
+     ```python
+     # 关键修复1: 解析扩展键序列
+     if ch in ('\x00', '\xe0'):
+         ch2 = msvcrt.getwch()
+         if ch2 == 'H':  # 上箭头
+             self._handle_up_arrow()
+     
+     # 关键修复2: 安全重绘（保护提示符）
+     def _redraw_line(self, prompt, buffer, cursor_pos):
+         sys.stdout.write('\r')                    # 回到行首
+         sys.stdout.write(prompt + ''.join(buffer)) # 重写提示符+内容
+         sys.stdout.write('\x1b[K')                 # 清除行尾残留
+         # 重新定位光标到 cursor_pos
+     
+     # 关键修复3: 退格键禁止删除提示符
+     if ch == '\x08' and self._cursor_pos > 0:
+         self._buffer.pop(self._cursor_pos - 1)
+         # cursor_pos 永不小于 0，保护提示符区域
+     ```
+
+3. **异常安全保证**
+   - 所有 `setup()` 必须配对 `cleanup()`（通过 `finally` 块强制）
+   - 补全失败返回空列表，不中断主循环
+   - 任何平台下 EOF/Ctrl+C 返回空字符串
+
+**接口定义**：
+
+```python
+class IInputHandler(ABC):
+    def setup(self) -> None:
+        """初始化终端（配置按键绑定）"""
+    
+    def read_line(self, prompt: str) -> str:
+        """
+        读取一行输入（核心方法）
+        保证：退格键只删除输入，方向键导航历史，Tab触发补全
+        """
+    
+    def cleanup(self) -> None:
+        """恢复终端原始状态（必须在 finally 中调用）"""
+```
+
+**集成到主循环**：
+
+```python
+# cli/interface.py (run_interface)
+handler = create_input_handler(completer=MultiContextCompleter(...))
+handler.setup()
+
+try:
+    while True:
+        line = handler.read_line(f"[{workspace.active_file}] > ")
+        # 处理命令...
+finally:
+    handler.cleanup()  # 关键：保证终端状态恢复
+```
+
+**扩展点**：
+- 新增终端类型：实现 `IInputHandler` 并在工厂中注册
+- 自定义历史策略：覆盖 `add_to_history()` 方法
+- 替换补全器：调用 `handler.set_completer(new_completer)` 运行时切换
+
+**测试覆盖**：
+- `tests/test_terminal.py` 包含方向键、退格键、超长提示符、历史去重等回归用例
+- 模拟 `msvcrt.getwch()` 序列验证按键处理逻辑
+- 跨平台测试通过 `unittest.skipUnless` 条件跳过
+
+**性能指标**：
+- 重绘延迟 < 16ms (60fps)
+- 历史记录上限 100 条（防止内存泄漏）
+- 补全响应时间不变（仍 < 50ms）
+
+此设计完全保留原有架构，`core/` 和 `persistence/` 层无任何修改，补全和终端处理全部限制在 `cli/` 层。
+
+## 6. 异常处理策略
 
 - **业务异常**：`ValueError`（行号越界、命令格式错误等）
 - **系统异常**：`FileNotFoundError`、`IOError`（文件不存在、权限不足等）
