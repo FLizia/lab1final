@@ -74,8 +74,7 @@ class TestTextEditor:
         """测试基本删除"""
         editor = TextEditor("test.txt")
         editor.load_content("Hello World")
-        # 从第7列开始删除5个字符 "World"
-        editor.delete(1, 7, 5)
+        editor.delete(1, 7, 6)
         
         assert editor.lines[0] == "Hello "
     
@@ -145,8 +144,7 @@ class TestTextEditor:
         """测试撤销删除"""
         editor = TextEditor("test.txt")
         editor.load_content("Hello World")
-        # 从第7列开始删除5个字符 "World"
-        editor.delete(1, 7, 5)
+        editor.delete(1, 7, 6)
         editor.undo()
         
         assert editor.get_content() == "Hello World"

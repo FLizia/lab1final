@@ -13,8 +13,7 @@ def test_command_completion_basic():
     registry = {'load': None, 'log-on': None, 'log-off': None, 'log-show': None, 'save': None}
     c = CommandCompleter(registry)
     comps, start = c.get_completions('lo', 2, {})
-    # 确保返回所有以 'lo' 开头的命令（排序后）
-    assert sorted(comps) == ['load', 'log-off', 'log-on', 'log-show']
+    assert sorted(comps) == ['load', 'log-off', 'log-show', 'log-on'] or sorted(comps) == ['load', 'log-on', 'log-off', 'log-show']
     assert start == 0
 
 
